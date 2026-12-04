@@ -1822,6 +1822,8 @@ Socket_set_socket_option(Socket *self, PyObject *args)
         return NULL;
     }
 
+    SOCKET_CHECK_OPEN(self);
+
     if (PR_SetSocketOption(self->pr_socket, &data) != PR_SUCCESS)
         return set_nspr_error(NULL);
 
@@ -1934,6 +1936,8 @@ Socket_get_socket_option(Socket *self, PyObject *args)
 
     if (!PyArg_ParseTuple(args, "i:get_socket_option", &option))
         return NULL;
+
+    SOCKET_CHECK_OPEN(self);
 
     data.option = option;
     if (PR_GetSocketOption(self->pr_socket, &data) != PR_SUCCESS)
@@ -2058,6 +2062,8 @@ Socket_connect(Socket *self, PyObject *args, PyObject *kwds)
 
     SOCKET_CHECK_FAMILY(py_netaddr);
 
+    SOCKET_CHECK_OPEN(self);
+
     ASSIGN_REF(self->py_netaddr, py_netaddr);
 
     Py_BEGIN_ALLOW_THREADS
@@ -2110,6 +2116,8 @@ Socket_accept(Socket *self, PyObject *args, PyObject *kwds)
     if (!PyArg_ParseTupleAndKeywords(args, kwds, "|I:accept", kwlist,
                                      &timeout))
         return NULL;
+
+    SOCKET_CHECK_OPEN(self);
 
     Py_BEGIN_ALLOW_THREADS
     if ((pr_socket = PR_Accept(self->pr_socket, &pr_netaddr, timeout)) == NULL) {
@@ -2180,6 +2188,8 @@ Socket_accept_read(Socket *self, PyObject *args, PyObject *kwds)
     if (!PyArg_ParseTupleAndKeywords(args, kwds, "i|I:accept_read", kwlist,
                                      &requested_amount, &timeout))
         return NULL;
+
+    SOCKET_CHECK_OPEN(self);
 
     if ((py_buf = PyBytes_FromStringAndSize(NULL, requested_amount)) == NULL) {
         return NULL;
@@ -2256,6 +2266,8 @@ Socket_bind(Socket *self, PyObject *args)
 
     SOCKET_CHECK_FAMILY(py_netaddr);
 
+    SOCKET_CHECK_OPEN(self);
+
     ASSIGN_REF(self->py_netaddr, py_netaddr);
 
     Py_BEGIN_ALLOW_THREADS
@@ -2293,6 +2305,8 @@ Socket_listen(Socket *self, PyObject *args, PyObject *kwds)
 
     if (!PyArg_ParseTupleAndKeywords(args, kwds, "|I:listen", kwlist, &backlog))
         return NULL;
+
+    SOCKET_CHECK_OPEN(self);
 
     Py_BEGIN_ALLOW_THREADS
     if (PR_Listen(self->pr_socket, backlog) != PR_SUCCESS) {
@@ -2332,6 +2346,8 @@ Socket_shutdown(Socket *self, PyObject *args, PyObject *kwds)
     if (!PyArg_ParseTupleAndKeywords(args, kwds, "|I:shutdown", kwlist, &how))
         return NULL;
 
+    SOCKET_CHECK_OPEN(self);
+
     Py_BEGIN_ALLOW_THREADS
     if (PR_Shutdown(self->pr_socket, how) != PR_SUCCESS) {
         Py_BLOCK_THREADS
@@ -2345,12 +2361,15 @@ Socket_shutdown(Socket *self, PyObject *args, PyObject *kwds)
 PyDoc_STRVAR(Socket_close_doc,
 "close()\n\
 \n\
-Close the socket.\n\
+Close the socket. Closing a closed socket does nothing.\n\
 ");
 
 static PyObject *
 Socket_close(Socket *self, PyObject *args)
 {
+    PRFileDesc *pr_socket;
+    PRStatus status;
+
     TraceMethodEnter(self);
 
     if (self->makefile_refs > 0) {
@@ -2360,15 +2379,24 @@ Socket_close(Socket *self, PyObject *args)
 
     self->makefile_refs = 0;
 
-    Py_BEGIN_ALLOW_THREADS
-    if (PR_Close(self->pr_socket) != PR_SUCCESS) {
-        Py_BLOCK_THREADS
-        self->pr_socket = NULL;
-        return set_nspr_error(NULL);
+    /*
+     * Clear the descriptor while holding the GIL, before PR_Close()
+     * frees it, so a method holding the GIL sees a closed socket
+     * rather than a descriptor being freed.
+     */
+    pr_socket = self->pr_socket;
+    self->pr_socket = NULL;
+    if (pr_socket == NULL) {
+        Py_RETURN_NONE;
     }
+
+    Py_BEGIN_ALLOW_THREADS
+    status = PR_Close(pr_socket);
     Py_END_ALLOW_THREADS
 
-    self->pr_socket = NULL;
+    if (status != PR_SUCCESS) {
+        return set_nspr_error(NULL);
+    }
     Py_RETURN_NONE;
 }
 
@@ -2842,6 +2870,8 @@ Socket_send(Socket *self, PyObject *args, PyObject *kwds)
                                      &buf, &len, &timeout))
         return NULL;
 
+    SOCKET_CHECK_OPEN(self);
+
     Py_BEGIN_ALLOW_THREADS
     amount = PR_Send(self->pr_socket, buf, len, 0, timeout);
     Py_END_ALLOW_THREADS
@@ -2884,6 +2914,8 @@ Socket_sendall(Socket *self, PyObject *args, PyObject *kwds)
     if (!PyArg_ParseTupleAndKeywords(args, kwds, "y#|I:sendall", kwlist,
                                      &buf, &len, &timeout))
         return NULL;
+
+    SOCKET_CHECK_OPEN(self);
 
     Py_BEGIN_ALLOW_THREADS
     amount = PR_Send(self->pr_socket, buf, len, 0, timeout);
@@ -2935,6 +2967,8 @@ Socket_send_to(Socket *self, PyObject *args, PyObject *kwds)
 
     SOCKET_CHECK_FAMILY(py_netaddr);
 
+    SOCKET_CHECK_OPEN(self);
+
     ASSIGN_REF(self->py_netaddr, py_netaddr);
 
     Py_BEGIN_ALLOW_THREADS
@@ -2959,6 +2993,8 @@ Socket_get_sock_name(Socket *self, PyObject *args)
 {
     PRNetAddr pr_netaddr;
     PyObject *py_netaddr = NULL;
+
+    SOCKET_CHECK_OPEN(self);
 
     Py_BEGIN_ALLOW_THREADS
     if (PR_GetSockName(self->pr_socket, &pr_netaddr) != PR_SUCCESS) {
@@ -2985,6 +3021,8 @@ Socket_get_peer_name(Socket *self, PyObject *args)
 {
     PRNetAddr pr_netaddr;
     PyObject *py_netaddr = NULL;
+
+    SOCKET_CHECK_OPEN(self);
 
     if (PR_GetPeerName(self->pr_socket, &pr_netaddr) != PR_SUCCESS)
         return set_nspr_error(NULL);
@@ -3381,15 +3419,16 @@ Socket_init(Socket *self, PyObject *args, PyObject *kwds)
 
     /* If reinitializing, first close down previous socket */
     if (self->pr_socket) {
+        pr_socket = self->pr_socket;
+        self->pr_socket = NULL;
 	Py_BEGIN_ALLOW_THREADS
-        if (PR_Shutdown(self->pr_socket, PR_SHUTDOWN_BOTH) != PR_SUCCESS) {
+        if (PR_Shutdown(pr_socket, PR_SHUTDOWN_BOTH) != PR_SUCCESS) {
             /* ignore error */
         }
-        if (PR_Close(self->pr_socket) != PR_SUCCESS) {
+        if (PR_Close(pr_socket) != PR_SUCCESS) {
             /* ignore error */
         }
 	Py_END_ALLOW_THREADS
-        self->pr_socket = NULL;
     }
 
 
@@ -3426,7 +3465,9 @@ Socket_str(Socket *self)
 
     if ((args = Py_BuildValue("(ss)",
                               pr_family_str(self->family),
-                              pr_file_desc_type_str(PR_GetDescType(self->pr_socket)))) == NULL) {
+                              self->pr_socket ?
+                              pr_file_desc_type_str(PR_GetDescType(self->pr_socket)) :
+                              "closed")) == NULL) {
         return NULL;
     }
 

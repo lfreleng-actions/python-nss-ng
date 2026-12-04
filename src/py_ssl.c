@@ -598,6 +598,11 @@ SSLSocket_accept(SSLSocket *self, PyObject *args, PyObject *kwds)
                                      &timeout))
         return NULL;
 
+    if (self->pr_socket == NULL) {
+        PyErr_SetString(PyExc_ValueError, "I/O operation on closed socket");
+        return NULL;
+    }
+
     Py_BEGIN_ALLOW_THREADS
     if ((pr_socket = PR_Accept(self->pr_socket, &pr_netaddr, timeout)) == NULL) {
         Py_BLOCK_THREADS
@@ -674,6 +679,14 @@ ssl_auth_certificate(void *arg, PRFileDesc *pr_socket, PRBool check_sig, PRBool 
     sec_status = PyObject_IsTrue(result) ? SECSuccess : SECFailure;
 
  exit:
+    /*
+     * The wrapper borrows a descriptor it does not own, which may be
+     * freed once the callback returns. Detach it under the GIL so a
+     * wrapper the callback kept acts as a closed socket.
+     */
+    if (py_ssl_socket != NULL) {
+        ((Socket *)py_ssl_socket)->pr_socket = NULL;
+    }
     Py_XDECREF(args);
     Py_XDECREF(result);
 
@@ -696,7 +709,9 @@ The callback has the following signature::\n\
     callback(socket, check_sig, is_server, [user_data1, ...]) -> bool\n\
 \n\
 socket\n\
-    the SSLSocket object\n\
+    an SSLSocket object for the connection being authenticated. It is\n\
+    valid only while the callback runs; once the callback returns it\n\
+    acts as a closed socket.\n\
 check_sig\n\
     boolean, True means signatures are to be checked and the\n\
     certificate chain is to be validated. False means they are not\n\
@@ -2008,6 +2023,154 @@ SSLSocket_set_ssl_version_range(SSLSocket *self, PyObject *args)
     Py_RETURN_NONE;
 }
 
+PyDoc_STRVAR(SSLSocket_set_named_groups_doc,
+"set_named_groups(groups)\n\
+\n\
+:Parameters:\n\
+    groups : sequence of int or string\n\
+        The key-exchange groups to enable, most preferred first. Each\n\
+        item is either a named group (``ssl_grp_*``) constant or its\n\
+        string equivalent, see `named_group_from_name()`.\n\
+\n\
+Sets the TLS key-exchange groups this socket may use. The list\n\
+replaces NSS's defaults: every group it does not name is disabled.\n\
+Order is preference; a client offers the groups in this order and a\n\
+server picks from them in this order.\n\
+\n\
+The list does not change the cipher suites. A TLS 1.2 suite without\n\
+an ephemeral key exchange, such as ``TLS_RSA_*``, uses no group and\n\
+succeeds whatever the list says; to make every handshake use a listed\n\
+group, require TLS 1.3 or disable such suites with `set_cipher_pref()`.\n\
+\n\
+An integer is passed to NSS as given, so a group NSS adds later can be\n\
+named by its IANA code point (0 to 65535) before this module has a\n\
+constant for it. NSS ignores a code point it does not implement. A\n\
+string naming a group the NSS this module was built against does not\n\
+provide raises ValueError.\n\
+\n\
+A post-quantum hybrid group, such as ``SecP384r1MLKEM1024``, needs\n\
+TLS 1.3 on both peers; see `set_ssl_version_range()`.\n\
+\n\
+Raises TypeError when groups is not a sequence or an item is neither\n\
+an int nor a string, and ValueError when groups is empty, names a\n\
+group twice, or holds an unknown name, and NSPRError when the socket\n\
+is closed or NSS refuses the list. NSS has no way to read the list\n\
+back, so there is no matching getter.\n\
+\n\
+Example::\n\
+\n\
+    sock.set_named_groups(['SecP384r1MLKEM1024', 'secp384r1'])\n\
+");
+
+static PyObject *
+SSLSocket_set_named_groups(SSLSocket *self, PyObject *args)
+{
+    PyObject *py_groups = NULL;
+    PyObject *py_seq = NULL;
+    PyObject *py_item = NULL;
+    PyObject *result = NULL;
+    SSLNamedGroup *groups = NULL;
+    Py_ssize_t n_groups, i, j;
+    long value;
+    SECStatus status;
+
+    TraceMethodEnter(self);
+
+    if (!PyArg_ParseTuple(args, "O:set_named_groups", &py_groups))
+        return NULL;
+
+    if (PyUnicode_Check(py_groups) || PyBytes_Check(py_groups) ||
+        PyByteArray_Check(py_groups) || !PySequence_Check(py_groups)) {
+        PyErr_Format(PyExc_TypeError,
+                     "groups must be a sequence of int or str, not %.200s",
+                     Py_TYPE(py_groups)->tp_name);
+        return NULL;
+    }
+
+    /*
+     * Snapshot into a tuple: converting a str item calls its lower()
+     * method, which a subclass may override to mutate a list argument.
+     */
+    if ((py_seq = PySequence_Tuple(py_groups)) == NULL) {
+        return NULL;
+    }
+
+    n_groups = PyTuple_GET_SIZE(py_seq);
+    if (n_groups == 0) {
+        PyErr_SetString(PyExc_ValueError, "groups must not be empty");
+        goto exit;
+    }
+    if ((size_t)n_groups > UINT_MAX) {
+        PyErr_SetString(PyExc_ValueError, "too many groups");
+        goto exit;
+    }
+
+    if ((groups = PyMem_New(SSLNamedGroup, n_groups)) == NULL) {
+        PyErr_NoMemory();
+        goto exit;
+    }
+
+    for (i = 0; i < n_groups; i++) {
+        py_item = PyTuple_GET_ITEM(py_seq, i);
+
+        if (PyLong_Check(py_item) && !PyBool_Check(py_item)) {
+            value = PyLong_AsLong(py_item);
+            if (value == -1 && PyErr_Occurred()) {
+                goto exit;
+            }
+            if (value < 0 || value > 0xFFFF) {
+                PyErr_Format(PyExc_ValueError,
+                             "named group %ld is outside the range 0 to 65535", value);
+                goto exit;
+            }
+            groups[i] = (SSLNamedGroup)value;
+        } else if (PyUnicode_Check(py_item)) {
+            if (named_group_from_name(py_item, &groups[i]) != SECSuccess) {
+                goto exit;
+            }
+        } else {
+            PyErr_Format(PyExc_TypeError,
+                         "named group must be an int or str, not %.200s",
+                         Py_TYPE(py_item)->tp_name);
+            goto exit;
+        }
+
+        for (j = 0; j < i; j++) {
+            if (groups[j] == groups[i]) {
+                PyErr_Format(PyExc_ValueError, "duplicate named group: %R", py_item);
+                goto exit;
+            }
+        }
+    }
+
+    /*
+     * Converting a str item runs Python code, which may close the
+     * socket. Keep the GIL across the call, as set_ssl_version_range()
+     * does: close() clears pr_socket under the GIL before it frees the
+     * descriptor, and the auth-certificate callback detaches its borrowed
+     * wrapper on return, so a non-NULL pointer here stays valid.
+     */
+    if (self->pr_socket == NULL) {
+        PR_SetError(PR_BAD_DESCRIPTOR_ERROR, 0);
+        set_nspr_error("socket is closed");
+        goto exit;
+    }
+
+    status = SSL_NamedGroupConfig(self->pr_socket, groups, (unsigned int)n_groups);
+    if (status != SECSuccess) {
+        set_nspr_error(NULL);
+        goto exit;
+    }
+
+    result = Py_None;
+    Py_INCREF(result);
+
+ exit:
+    PyMem_Free(groups);
+    Py_DECREF(py_seq);
+    return result;
+}
+
 PyDoc_STRVAR(SSLSocket_get_ssl_version_range_doc,
 "get_ssl_version_range(repr_kind=AsEnum) -> (min_version, max_version)\n\
 :Parameters:\n\
@@ -2249,6 +2412,7 @@ static PyMethodDef SSLSocket_methods[] = {
     {"rehandshake_timeout",           (PyCFunction)SSLSocket_rehandshake_timeout,           METH_VARARGS,               SSLSocket_rehandshake_timeout_doc},
     {"import_tcp_socket",             (PyCFunction)SSLSocket_import_tcp_socket,             METH_VARARGS|METH_STATIC,   SSLSocket_import_tcp_socket_doc},
     {"set_ssl_version_range",         (PyCFunction)SSLSocket_set_ssl_version_range,         METH_VARARGS,               SSLSocket_set_ssl_version_range_doc},
+    {"set_named_groups",              (PyCFunction)SSLSocket_set_named_groups,              METH_VARARGS,               SSLSocket_set_named_groups_doc},
     {"get_ssl_version_range",         (PyCFunction)SSLSocket_get_ssl_version_range,         METH_VARARGS|METH_KEYWORDS, SSLSocket_get_ssl_version_range_doc},
     {"get_ssl_channel_info",          (PyCFunction)SSLSocket_get_ssl_channel_info,          METH_NOARGS,                SSLSocket_get_ssl_channel_info_doc},
     {"get_negotiated_host",           (PyCFunction)SSLSocket_get_negotiated_host,           METH_NOARGS,                SSLSocket_get_negotiated_host_doc},

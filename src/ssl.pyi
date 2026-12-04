@@ -8,7 +8,7 @@ This file provides type hints for the C extension module nss.ssl.
 """
 
 import socket
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 # SSL Policy
@@ -309,6 +309,9 @@ class SSLSocket:
         """
         Set callback function for certificate authentication.
 
+        The socket passed to the callback is valid only while the
+        callback runs; once it returns, the socket acts as closed.
+
         Args:
             callback: Function to verify certificates
             *args: Additional arguments passed to callback
@@ -356,6 +359,36 @@ class SSLSocket:
             max_version: Maximum protocol version. Either a
                 ``SSL_LIBRARY_VERSION_*`` enumerated constant (int) or
                 its string equivalent (e.g. ``'tls1.2'``).
+        """
+        ...
+
+    def set_named_groups(self, groups: Sequence[int | str]) -> None:
+        """
+        Set the TLS key-exchange groups this socket may use.
+
+        The list replaces NSS's defaults: every group it does not name
+        is disabled. Order is preference, most preferred first. A
+        post-quantum hybrid group (e.g. ``'SecP384r1MLKEM1024'``)
+        needs TLS 1.3 on both peers.
+
+        The list does not change the cipher suites. A TLS 1.2 suite
+        without an ephemeral key exchange, such as ``TLS_RSA_*``, uses
+        no group and succeeds whatever the list says; to make every
+        handshake use a listed group, require TLS 1.3 or disable such
+        suites with ``set_cipher_pref()``.
+
+        Args:
+            groups: Non-empty sequence of named groups. Each item is
+                either an ``ssl_grp_*`` constant or other IANA code
+                point (int), passed to NSS as given, or a name
+                accepted by ``named_group_from_name()`` (str).
+
+        Raises:
+            TypeError: ``groups`` is not a sequence, or an item is
+                neither an int nor a str.
+            ValueError: ``groups`` is empty, names a group twice, or
+                holds an unknown or unavailable name.
+            NSPRError: The socket is closed, or NSS refuses the list.
         """
         ...
 
@@ -520,7 +553,7 @@ class SSLSocket:
         ...
 
     def close(self) -> None:
-        """Close the socket."""
+        """Close the socket. Closing a closed socket does nothing."""
         ...
 
     def shutdown(self, how: int = socket.SHUT_RDWR) -> None:

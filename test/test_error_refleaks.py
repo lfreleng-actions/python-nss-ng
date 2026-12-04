@@ -190,3 +190,24 @@ class TestNamedGroupReferenceLeaks:
         for fn in (unknown_name, unknown_value, not_a_name):
             _, per_call = _growth(fn, "str")
             assert per_call < MAX_BYTES_PER_ITERATION
+
+    def test_rejected_group_lists_do_not_leak(self, nss_db_context):
+        sock = nss.ssl.SSLSocket(nss.io.PR_AF_INET)
+        try:
+            rejected = (
+                (ValueError, ["secp384r1", "a group name long enough to allocate" * 2]),
+                (ValueError, ["secp384r1", "secp384r1"]),
+                (ValueError, [24, 70000]),
+                (TypeError, [24, 1.5]),
+                (nss.error.NSPRError, list(range(1, 300))),
+            )
+            for exc, groups in rejected:
+
+                def call(exc=exc, groups=groups):
+                    with pytest.raises(exc):
+                        sock.set_named_groups(groups)
+
+                _, per_call = _growth(call, "list")
+                assert per_call < MAX_BYTES_PER_ITERATION
+        finally:
+            sock.close()
