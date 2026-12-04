@@ -6728,7 +6728,7 @@ RSAGenParams_dealloc(RSAGenParams* self)
 }
 
 PyDoc_STRVAR(RSAGenParams_doc,
-"RSAGenParams(key_size=1024, public_exponent=0x10001)\n\
+"RSAGenParams(key_size=4096, public_exponent=0x10001)\n\
 \n\
 :Parameters:\n\
     key_size : integer\n\
@@ -6743,7 +6743,7 @@ static int
 RSAGenParams_init(RSAGenParams *self, PyObject *args, PyObject *kwds)
 {
     static char *kwlist[] = {"key_size", "exponent", NULL};
-    int key_size = 1024;
+    int key_size = 4096;
     unsigned long public_exponent = 0x10001;
 
     TraceMethodEnter(self);

@@ -11,7 +11,6 @@ pytestmark = pytest.mark.usefixtures("nss_db_context")
 
 
 class TestRSAGenParamsDefaults:
-    @pytest.mark.xfail(strict=True, reason="default key size not yet 4096")
     def test_default_key_size(self):
         assert nss.RSAGenParams().key_size == 4096
 
