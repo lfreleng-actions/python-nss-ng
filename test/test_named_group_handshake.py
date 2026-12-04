@@ -96,7 +96,7 @@ class _Server:
         assert not self.thread.is_alive(), "server thread did not finish"
 
 
-def _client(port, named_groups, version, retained=None, while_open=None):
+def _client(port, named_groups, version, ciphers=None, retained=None, while_open=None):
     sock = ssl.SSLSocket(io.PR_AF_INET)
     try:
         sock.set_ssl_option(ssl.SSL_SECURITY, True)
@@ -112,6 +112,9 @@ def _client(port, named_groups, version, retained=None, while_open=None):
 
             sock.set_auth_certificate_callback(retain, nss.get_default_certdb())
         _configure(sock, named_groups, version)
+        if ciphers is not None:
+            for cipher in ssl.ssl_implemented_ciphers:
+                sock.set_cipher_pref(cipher, cipher in ciphers)
         sock.connect(io.NetworkAddress(io.PR_IpAddrLoopback, port), TIMEOUT)
         sock.send(b"ping\n")
         assert sock.readline() == b"{ping}\n"
@@ -135,11 +138,20 @@ def handshake(nss_db_context):
     )
     ssl.config_server_session_id_cache()
 
-    def run(client_groups, server_groups, version=None, retained=None, while_open=None):
+    def run(
+        client_groups,
+        server_groups,
+        version=None,
+        client_ciphers=None,
+        retained=None,
+        while_open=None,
+    ):
         server = _Server(server_groups, version)
         client_info = client_error = None
         try:
-            client_info = _client(server.port, client_groups, version, retained, while_open)
+            client_info = _client(
+                server.port, client_groups, version, client_ciphers, retained, while_open
+            )
         except NSPRError as e:
             client_error = e
         finally:
@@ -189,6 +201,23 @@ class TestNamedGroupHandshake:
         assert server_info is not None
         assert client_info.kea_group_name == "secp384r1"
         assert server_info.kea_group_name == "secp384r1"
+
+    def test_tls12_rsa_key_exchange_uses_no_group(self, handshake):
+        # Static RSA key exchange negotiates no named group, so the group
+        # list does not stop it
+        client_info, server_info, error = handshake(
+            ["secp384r1"],
+            ["secp384r1"],
+            version="tls1.2",
+            client_ciphers={ssl.TLS_RSA_WITH_AES_128_GCM_SHA256},
+        )
+        assert error is None
+        assert client_info is not None
+        assert server_info is not None
+        assert client_info.cipher_suite == ssl.TLS_RSA_WITH_AES_128_GCM_SHA256
+        for info in (client_info, server_info):
+            assert info.kea_group == 65537
+            assert info.kea_group_name == "65537"
 
     def test_retained_callback_socket_is_detached(self, handshake):
         # The socket passed to the auth-certificate callback borrows the
@@ -245,3 +274,15 @@ class TestNamedGroupHandshake:
         for info in (client_info, server_info):
             assert info.kea_group == 4589
             assert info.kea_group_name == "SecP384r1MLKEM1024"
+
+    @pytest.mark.skipif(
+        not hasattr(ssl, "ssl_grp_kem_secp384r1mlkem1024"),
+        reason="NSS build lacks SecP384r1MLKEM1024",
+    )
+    def test_hybrid_preference_falls_back(self, handshake):
+        client_info, _, error = handshake(
+            ["SecP384r1MLKEM1024", "secp384r1"], ["secp384r1"], version="tls1.3"
+        )
+        assert error is None
+        assert client_info is not None
+        assert client_info.kea_group_name == "secp384r1"
