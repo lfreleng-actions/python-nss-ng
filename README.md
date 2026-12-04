@@ -260,6 +260,9 @@ python-nss-ng/
 More information on python-nss-ng is available on the
 [python-nss-ng project page](http://www.mozilla.org/projects/security/pki/python-nss-ng).
 
+To restrict or prefer the TLS key-exchange groups a connection uses, see
+[Restricting TLS Key-Exchange Groups](doc/TLS_KEY_EXCHANGE_GROUPS.md).
+
 For information on NSS and NSPR, see the following:
 
 - Network Security Services:

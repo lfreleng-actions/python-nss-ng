@@ -40,6 +40,29 @@ static PyObject *ssl_library_version_value_to_name = NULL;
 static PyObject *ssl_library_version_alias_to_value = NULL;
 static PyObject *ssl_library_version_value_to_alias = NULL;
 
+static PyObject *named_group_name_to_value = NULL;
+static PyObject *named_group_value_to_name = NULL;
+
+static PyObject *named_group_alias_to_value = NULL;
+static PyObject *named_group_value_to_alias = NULL;
+
+/*
+ * Named groups this module knows by name, constant name then alias,
+ * which the NSS it was built against does not provide.
+ */
+static const char *const unavailable_named_groups[] = {
+#ifndef HAVE_SSL_GRP_KEM_SECP256R1MLKEM768
+    "ssl_grp_kem_secp256r1mlkem768",  "SecP256r1MLKEM768",
+#endif
+#ifndef HAVE_SSL_GRP_KEM_MLKEM768X25519
+    "ssl_grp_kem_mlkem768x25519",     "X25519MLKEM768",
+#endif
+#ifndef HAVE_SSL_GRP_KEM_SECP384R1MLKEM1024
+    "ssl_grp_kem_secp384r1mlkem1024", "SecP384r1MLKEM1024",
+#endif
+    NULL
+};
+
 static PyObject *
 ssl_version_to_repr_kind(unsigned int major, unsigned int minor,
                          RepresentationKind repr_kind);
@@ -59,6 +82,15 @@ ssl_library_version_from_name(PyObject *py_name, unsigned long *version_enum);
 
 static SECStatus
 ssl_library_version_from_pyobject(PyObject *py_value, const char *bound, unsigned long *version_enum);
+
+static PyObject *
+named_group_to_repr_kind(unsigned long group, RepresentationKind repr_kind);
+
+static SECStatus
+named_group_from_name(PyObject *py_name, SSLNamedGroup *group);
+
+static PyObject *
+named_group_display_name(unsigned long group);
 
 static PyObject *
 SSLChannelInformation_new_from_SSLChannelInfo(SSLChannelInfo *info);
@@ -569,6 +601,11 @@ SSLSocket_accept(SSLSocket *self, PyObject *args, PyObject *kwds)
                                      &timeout))
         return NULL;
 
+    if (self->pr_socket == NULL) {
+        PyErr_SetString(PyExc_ValueError, "I/O operation on closed socket");
+        return NULL;
+    }
+
     Py_BEGIN_ALLOW_THREADS
     if ((pr_socket = PR_Accept(self->pr_socket, &pr_netaddr, timeout)) == NULL) {
         Py_BLOCK_THREADS
@@ -645,6 +682,14 @@ ssl_auth_certificate(void *arg, PRFileDesc *pr_socket, PRBool check_sig, PRBool 
     sec_status = PyObject_IsTrue(result) ? SECSuccess : SECFailure;
 
  exit:
+    /*
+     * The wrapper borrows a descriptor it does not own, which may be
+     * freed once the callback returns. Detach it under the GIL so a
+     * wrapper the callback kept acts as a closed socket.
+     */
+    if (py_ssl_socket != NULL) {
+        ((Socket *)py_ssl_socket)->pr_socket = NULL;
+    }
     Py_XDECREF(args);
     Py_XDECREF(result);
 
@@ -667,7 +712,9 @@ The callback has the following signature::\n\
     callback(socket, check_sig, is_server, [user_data1, ...]) -> bool\n\
 \n\
 socket\n\
-    the SSLSocket object\n\
+    an SSLSocket object for the connection being authenticated. It is\n\
+    valid only while the callback runs; once the callback returns it\n\
+    acts as a closed socket.\n\
 check_sig\n\
     boolean, True means signatures are to be checked and the\n\
     certificate chain is to be validated. False means they are not\n\
@@ -1979,6 +2026,154 @@ SSLSocket_set_ssl_version_range(SSLSocket *self, PyObject *args)
     Py_RETURN_NONE;
 }
 
+PyDoc_STRVAR(SSLSocket_set_named_groups_doc,
+"set_named_groups(groups)\n\
+\n\
+:Parameters:\n\
+    groups : sequence of int or string\n\
+        The key-exchange groups to enable, most preferred first. Each\n\
+        item is either a named group (``ssl_grp_*``) constant or its\n\
+        string equivalent, see `named_group_from_name()`.\n\
+\n\
+Sets the TLS key-exchange groups this socket may use. The list\n\
+replaces NSS's defaults: every group it does not name is disabled.\n\
+Order is preference; a client offers the groups in this order and a\n\
+server picks from them in this order.\n\
+\n\
+The list does not change the cipher suites. A TLS 1.2 suite without\n\
+an ephemeral key exchange, such as ``TLS_RSA_*``, uses no group and\n\
+succeeds whatever the list says; to make every handshake use a listed\n\
+group, require TLS 1.3 or disable such suites with `set_cipher_pref()`.\n\
+\n\
+An integer is passed to NSS as given, so a group NSS adds later can be\n\
+named by its IANA code point (0 to 65535) before this module has a\n\
+constant for it. NSS ignores a code point it does not implement. A\n\
+string naming a group the NSS this module was built against does not\n\
+provide raises ValueError.\n\
+\n\
+A post-quantum hybrid group, such as ``SecP384r1MLKEM1024``, needs\n\
+TLS 1.3 on both peers; see `set_ssl_version_range()`.\n\
+\n\
+Raises TypeError when groups is not a sequence or an item is neither\n\
+an int nor a string, and ValueError when groups is empty, names a\n\
+group twice, or holds an unknown name, and NSPRError when the socket\n\
+is closed or NSS refuses the list. NSS has no way to read the list\n\
+back, so there is no matching getter.\n\
+\n\
+Example::\n\
+\n\
+    sock.set_named_groups(['SecP384r1MLKEM1024', 'secp384r1'])\n\
+");
+
+static PyObject *
+SSLSocket_set_named_groups(SSLSocket *self, PyObject *args)
+{
+    PyObject *py_groups = NULL;
+    PyObject *py_seq = NULL;
+    PyObject *py_item = NULL;
+    PyObject *result = NULL;
+    SSLNamedGroup *groups = NULL;
+    Py_ssize_t n_groups, i, j;
+    long value;
+    SECStatus status;
+
+    TraceMethodEnter(self);
+
+    if (!PyArg_ParseTuple(args, "O:set_named_groups", &py_groups))
+        return NULL;
+
+    if (PyUnicode_Check(py_groups) || PyBytes_Check(py_groups) ||
+        PyByteArray_Check(py_groups) || !PySequence_Check(py_groups)) {
+        PyErr_Format(PyExc_TypeError,
+                     "groups must be a sequence of int or str, not %.200s",
+                     Py_TYPE(py_groups)->tp_name);
+        return NULL;
+    }
+
+    /*
+     * Snapshot into a tuple: converting a str item calls its lower()
+     * method, which a subclass may override to mutate a list argument.
+     */
+    if ((py_seq = PySequence_Tuple(py_groups)) == NULL) {
+        return NULL;
+    }
+
+    n_groups = PyTuple_GET_SIZE(py_seq);
+    if (n_groups == 0) {
+        PyErr_SetString(PyExc_ValueError, "groups must not be empty");
+        goto exit;
+    }
+    if ((size_t)n_groups > UINT_MAX) {
+        PyErr_SetString(PyExc_ValueError, "too many groups");
+        goto exit;
+    }
+
+    if ((groups = PyMem_New(SSLNamedGroup, n_groups)) == NULL) {
+        PyErr_NoMemory();
+        goto exit;
+    }
+
+    for (i = 0; i < n_groups; i++) {
+        py_item = PyTuple_GET_ITEM(py_seq, i);
+
+        if (PyLong_Check(py_item) && !PyBool_Check(py_item)) {
+            value = PyLong_AsLong(py_item);
+            if (value == -1 && PyErr_Occurred()) {
+                goto exit;
+            }
+            if (value < 0 || value > 0xFFFF) {
+                PyErr_Format(PyExc_ValueError,
+                             "named group %ld is outside the range 0 to 65535", value);
+                goto exit;
+            }
+            groups[i] = (SSLNamedGroup)value;
+        } else if (PyUnicode_Check(py_item)) {
+            if (named_group_from_name(py_item, &groups[i]) != SECSuccess) {
+                goto exit;
+            }
+        } else {
+            PyErr_Format(PyExc_TypeError,
+                         "named group must be an int or str, not %.200s",
+                         Py_TYPE(py_item)->tp_name);
+            goto exit;
+        }
+
+        for (j = 0; j < i; j++) {
+            if (groups[j] == groups[i]) {
+                PyErr_Format(PyExc_ValueError, "duplicate named group: %R", py_item);
+                goto exit;
+            }
+        }
+    }
+
+    /*
+     * Converting a str item runs Python code, which may close the
+     * socket. Keep the GIL across the call, as set_ssl_version_range()
+     * does: close() clears pr_socket under the GIL before it frees the
+     * descriptor, and the auth-certificate callback detaches its borrowed
+     * wrapper on return, so a non-NULL pointer here stays valid.
+     */
+    if (self->pr_socket == NULL) {
+        PR_SetError(PR_BAD_DESCRIPTOR_ERROR, 0);
+        set_nspr_error("socket is closed");
+        goto exit;
+    }
+
+    status = SSL_NamedGroupConfig(self->pr_socket, groups, (unsigned int)n_groups);
+    if (status != SECSuccess) {
+        set_nspr_error(NULL);
+        goto exit;
+    }
+
+    result = Py_None;
+    Py_INCREF(result);
+
+ exit:
+    PyMem_Free(groups);
+    Py_DECREF(py_seq);
+    return result;
+}
+
 PyDoc_STRVAR(SSLSocket_get_ssl_version_range_doc,
 "get_ssl_version_range(repr_kind=AsEnum) -> (min_version, max_version)\n\
 :Parameters:\n\
@@ -2220,6 +2415,7 @@ static PyMethodDef SSLSocket_methods[] = {
     {"rehandshake_timeout",           (PyCFunction)SSLSocket_rehandshake_timeout,           METH_VARARGS,               SSLSocket_rehandshake_timeout_doc},
     {"import_tcp_socket",             (PyCFunction)SSLSocket_import_tcp_socket,             METH_VARARGS|METH_STATIC,   SSLSocket_import_tcp_socket_doc},
     {"set_ssl_version_range",         (PyCFunction)SSLSocket_set_ssl_version_range,         METH_VARARGS,               SSLSocket_set_ssl_version_range_doc},
+    {"set_named_groups",              (PyCFunction)SSLSocket_set_named_groups,              METH_VARARGS,               SSLSocket_set_named_groups_doc},
     {"get_ssl_version_range",         (PyCFunction)SSLSocket_get_ssl_version_range,         METH_VARARGS|METH_KEYWORDS, SSLSocket_get_ssl_version_range_doc},
     {"get_ssl_channel_info",          (PyCFunction)SSLSocket_get_ssl_channel_info,          METH_NOARGS,                SSLSocket_get_ssl_channel_info_doc},
     {"get_negotiated_host",           (PyCFunction)SSLSocket_get_negotiated_host,           METH_NOARGS,                SSLSocket_get_negotiated_host_doc},
@@ -2328,7 +2524,8 @@ SSLSocket_init(SSLSocket *self, PyObject *args, PyObject *kwds)
     if (SocketType.tp_init((PyObject *)self, args, kwds) < 0)
         return -1;
 
-    if ((ssl_socket = SSL_ImportFD(NULL, self->pr_socket)) == NULL) {
+    ssl_socket = SSL_ImportFD(NULL, self->pr_socket);
+    if (ssl_socket == NULL) {
         set_nspr_error(NULL);
         return -1;
     }
@@ -2865,6 +3062,22 @@ SSLChannelInformation_get_kea_key_bits(SSLChannelInformation *self, void *closur
 }
 
 static PyObject *
+SSLChannelInformation_get_kea_group(SSLChannelInformation *self, void *closure)
+{
+    TraceMethodEnter(self);
+
+    return PyLong_FromLong(self->info.keaGroup);
+}
+
+static PyObject *
+SSLChannelInformation_get_kea_group_name(SSLChannelInformation *self, void *closure)
+{
+    TraceMethodEnter(self);
+
+    return named_group_display_name(self->info.keaGroup);
+}
+
+static PyObject *
 SSLChannelInformation_get_creation_time(SSLChannelInformation *self, void *closure)
 {
     TraceMethodEnter(self);
@@ -2949,6 +3162,8 @@ PyGetSetDef SSLChannelInformation_getseters[] = {
     {"cipher_suite",            (getter)SSLChannelInformation_get_cipher_suite,            NULL, "Returns the cipher suite enum", NULL},
     {"auth_key_bits",           (getter)SSLChannelInformation_get_auth_key_bits,           NULL, "Returns the auth key bits", NULL},
     {"kea_key_bits",            (getter)SSLChannelInformation_get_kea_key_bits,            NULL, "Returns the kea key bits", NULL},
+    {"kea_group",               (getter)SSLChannelInformation_get_kea_group,               NULL, "Returns the negotiated key-exchange named group (an ssl_grp_* constant or other IANA code point)", NULL},
+    {"kea_group_name",          (getter)SSLChannelInformation_get_kea_group_name,          NULL, "Returns the IANA name of the negotiated key-exchange named group, or its code point as a string if this module has no name for it", NULL},
     {"creation_time",           (getter)SSLChannelInformation_get_creation_time,           NULL, "Returns creation time as a DateTime object in local time zone", NULL},
     {"creation_time_utc",       (getter)SSLChannelInformation_get_creation_time_utc,       NULL, "Returns creation time as a DateTime object in UTC time zone", NULL},
     {"last_access_time",        (getter)SSLChannelInformation_get_last_access_time,        NULL, "Returns last access time as a DateTime object in local time zone", NULL},
@@ -3009,7 +3224,14 @@ SSLChannelInformation_format_lines(SSLChannelInformation *self, PyObject *args, 
     Py_CLEAR(obj3);
 
     if ((obj2 = cipher_suite_to_name(self->info.cipherSuite)) == NULL) {
-        goto fail;
+        /* The name table lacks some suites, the TLS 1.3 ones among them */
+        if (!PyErr_ExceptionMatches(PyExc_KeyError)) {
+            goto fail;
+        }
+        PyErr_Clear();
+        if ((obj2 = PyUnicode_FromString(_("unknown"))) == NULL) {
+            goto fail;
+        }
     }
     if ((obj3 = PyBaseString_UTF8(obj2, "cipher_suite_to_name")) == NULL) {
         goto fail;
@@ -3031,6 +3253,16 @@ SSLChannelInformation_format_lines(SSLChannelInformation *self, PyObject *args, 
     obj1 = PyLong_FromLong(self->info.keaKeyBits);
     FMT_OBJ_AND_APPEND(lines, _("Key Exchange Key Bits"), obj1, level, fail);
     Py_CLEAR(obj1);
+
+    if ((obj2 = named_group_display_name(self->info.keaGroup)) == NULL) {
+        goto fail;
+    }
+    if ((obj1 = PyUnicode_FromFormat("%U (0x%x)", obj2, (unsigned int)self->info.keaGroup)) == NULL) {
+        goto fail;
+    }
+    FMT_OBJ_AND_APPEND(lines, _("Key Exchange Group"), obj1, level, fail);
+    Py_CLEAR(obj1);
+    Py_CLEAR(obj2);
 
     if ((obj1 = timestamp_to_DateTime(self->info.creationTime, false)) == NULL) {
         goto fail;
@@ -3897,6 +4129,159 @@ ssl_library_version_from_pyobject(PyObject *py_value, const char *bound, unsigne
     return SECFailure;
 }
 
+static int
+named_group_add_alias(long group, const char *alias)
+{
+    int result = -1;
+    PyObject *py_alias = NULL;
+    PyObject *py_lower_alias = NULL;
+    PyObject *py_value = NULL;
+
+    if ((py_alias = PyUnicode_FromString(alias)) == NULL) {
+        goto exit;
+    }
+    if ((py_lower_alias = PyUnicode_Lower(py_alias)) == NULL) {
+        goto exit;
+    }
+    if ((py_value = PyLong_FromLong(group)) == NULL) {
+        goto exit;
+    }
+    if (PyDict_SetItem(named_group_alias_to_value, py_lower_alias, py_value) != 0) {
+        goto exit;
+    }
+    if (PyDict_SetItem(named_group_value_to_alias, py_value, py_alias) != 0) {
+        goto exit;
+    }
+    result = 0;
+
+ exit:
+    Py_XDECREF(py_alias);
+    Py_XDECREF(py_lower_alias);
+    Py_XDECREF(py_value);
+    return result;
+}
+
+/*
+ * Return a new reference to the entry for group in lookup, or NULL
+ * with ValueError set when there is none.
+ */
+static PyObject *
+named_group_lookup(PyObject *lookup, unsigned long group)
+{
+    PyObject *py_value;
+    PyObject *py_name;
+
+    if ((py_value = PyLong_FromUnsignedLong(group)) == NULL) {
+        return NULL;
+    }
+
+    py_name = PyDict_GetItemWithError(lookup, py_value);
+    Py_DECREF(py_value);
+
+    if (py_name == NULL) {
+        if (!PyErr_Occurred()) {
+            PyErr_Format(PyExc_ValueError, "unknown named group: %lu", group);
+        }
+        return NULL;
+    }
+
+    Py_INCREF(py_name);
+    return py_name;
+}
+
+/*
+ * Return the IANA name of a named group, or its decimal code point when
+ * this module has no constant for it, so a group NSS adds later still
+ * reports something useful.
+ */
+static PyObject *
+named_group_display_name(unsigned long group)
+{
+    PyObject *py_value;
+    PyObject *py_name;
+
+    if ((py_value = PyLong_FromUnsignedLong(group)) == NULL) {
+        return NULL;
+    }
+
+    py_name = PyDict_GetItemWithError(named_group_value_to_alias, py_value);
+    Py_DECREF(py_value);
+
+    if (py_name == NULL) {
+        if (PyErr_Occurred()) {
+            return NULL;
+        }
+        return PyUnicode_FromFormat("%lu", group);
+    }
+
+    Py_INCREF(py_name);
+    return py_name;
+}
+
+static PyObject *
+named_group_to_repr_kind(unsigned long group, RepresentationKind repr_kind)
+{
+    switch(repr_kind) {
+    case AsEnum:
+        return PyLong_FromUnsignedLong(group);
+    case AsEnumName:
+        return named_group_lookup(named_group_value_to_name, group);
+    case AsString:
+        return named_group_lookup(named_group_value_to_alias, group);
+    default:
+        PyErr_Format(PyExc_ValueError, "Unsupported representation kind (%d)", repr_kind);
+        return NULL;
+    }
+}
+
+static SECStatus
+named_group_from_name(PyObject *py_name, SSLNamedGroup *group)
+{
+    PyObject *py_lower_name;
+    PyObject *py_value;
+    const char *name;
+    const char *const *unavailable;
+
+    if (!PyBaseString_Check(py_name)) {
+        PyErr_Format(PyExc_TypeError, "named group name must be a string, not %.200s",
+                     Py_TYPE(py_name)->tp_name);
+        return SECFailure;
+    }
+
+    if ((py_lower_name = PyUnicode_Lower(py_name)) == NULL) {
+        return SECFailure;
+    }
+
+    if ((py_value = PyDict_GetItemWithError(named_group_name_to_value, py_lower_name)) == NULL &&
+        !PyErr_Occurred()) {
+        py_value = PyDict_GetItemWithError(named_group_alias_to_value, py_lower_name);
+    }
+    Py_DECREF(py_lower_name);
+
+    if (py_value != NULL) {
+        *group = (SSLNamedGroup)PyLong_AsUnsignedLong(py_value);
+        return SECSuccess;
+    }
+    if (PyErr_Occurred()) {
+        return SECFailure;
+    }
+
+    if ((name = PyUnicode_AsUTF8(py_name)) == NULL) {
+        return SECFailure;
+    }
+    for (unavailable = unavailable_named_groups; *unavailable != NULL; unavailable++) {
+        if (strcasecmp(name, *unavailable) == 0) {
+            PyErr_Format(PyExc_ValueError,
+                         "named group %R is not provided by the NSS this module "
+                         "was built against (NSS %s)", py_name, NSS_VERSION);
+            return SECFailure;
+        }
+    }
+
+    PyErr_Format(PyExc_ValueError, "unknown named group: %R", py_name);
+    return SECFailure;
+}
+
 PyDoc_STRVAR(SSL_get_ssl_version_from_major_minor_doc,
 "get_ssl_version_from_major_minor(major, minor, repr_kind=AsString) -> Object\n\
 \n\
@@ -4021,6 +4406,105 @@ SSL_ssl_library_version_from_name(PyObject *self, PyObject *args)
     }
 
     return PyLong_FromLong(version_enum);
+}
+
+PyDoc_STRVAR(SSL_named_group_name_doc,
+"named_group_name(group, repr_kind=AsEnumName) -> string\n\
+\n\
+:Parameters:\n\
+    group : int\n\
+        A named group (``ssl_grp_*``) constant\n\
+    repr_kind : RepresentationKind constant\n\
+        Specifies what format the return value will be in.\n\
+        May be one of:\n\
+\n\
+        AsEnum\n\
+            The enumerated constant as an integer value.\n\
+        AsEnumName\n\
+            The name of the enumerated constant as a string.\n\
+        AsString\n\
+            The IANA TLS Supported Groups name of the group,\n\
+            see `named_group_from_name()`.\n\
+\n\
+Given a named group (``ssl_grp_*``) constant return it according to\n\
+repr_kind. Raises ValueError for a group this module has no name for.\n\
+");
+static PyObject *
+SSL_named_group_name(PyObject *self, PyObject *args, PyObject *kwds)
+{
+    static char *kwlist[] = {"group", "repr_kind", NULL};
+    unsigned long group;
+    RepresentationKind repr_kind = AsEnumName;
+
+    TraceMethodEnter(self);
+
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "k|i:named_group_name", kwlist,
+                                     &group, &repr_kind))
+        return NULL;
+
+    return named_group_to_repr_kind(group, repr_kind);
+}
+
+PyDoc_STRVAR(SSL_named_group_from_name_doc,
+"named_group_from_name(name) -> int\n\
+\n\
+:Parameters:\n\
+    name : string\n\
+        name of a named group\n\
+\n\
+Given the name of a TLS key-exchange named group return its integer\n\
+constant. The string comparison is case insensitive. Both the names\n\
+of the ``ssl_grp_*`` constants and the IANA TLS Supported Groups names\n\
+are recognized:\n\
+\n\
++--------------------+--------------------------------+\n\
+| Alias              | Constant                       |\n\
++====================+================================+\n\
+| secp256r1          | ssl_grp_ec_secp256r1           |\n\
++--------------------+--------------------------------+\n\
+| secp384r1          | ssl_grp_ec_secp384r1           |\n\
++--------------------+--------------------------------+\n\
+| secp521r1          | ssl_grp_ec_secp521r1           |\n\
++--------------------+--------------------------------+\n\
+| x25519             | ssl_grp_ec_curve25519          |\n\
++--------------------+--------------------------------+\n\
+| ffdhe2048          | ssl_grp_ffdhe_2048             |\n\
++--------------------+--------------------------------+\n\
+| ffdhe3072          | ssl_grp_ffdhe_3072             |\n\
++--------------------+--------------------------------+\n\
+| ffdhe4096          | ssl_grp_ffdhe_4096             |\n\
++--------------------+--------------------------------+\n\
+| ffdhe6144          | ssl_grp_ffdhe_6144             |\n\
++--------------------+--------------------------------+\n\
+| ffdhe8192          | ssl_grp_ffdhe_8192             |\n\
++--------------------+--------------------------------+\n\
+| SecP256r1MLKEM768  | ssl_grp_kem_secp256r1mlkem768  |\n\
++--------------------+--------------------------------+\n\
+| X25519MLKEM768     | ssl_grp_kem_mlkem768x25519     |\n\
++--------------------+--------------------------------+\n\
+| SecP384r1MLKEM1024 | ssl_grp_kem_secp384r1mlkem1024 |\n\
++--------------------+--------------------------------+\n\
+\n\
+The last three, the post-quantum hybrid groups, exist only when the\n\
+NSS this module was built against provides them; otherwise their\n\
+names raise ValueError saying so. An unknown name raises ValueError.\n\
+");
+static PyObject *
+SSL_named_group_from_name(PyObject *self, PyObject *args)
+{
+    PyObject *py_name;
+    SSLNamedGroup group;
+
+    TraceMethodEnter(self);
+
+    if (!PyArg_ParseTuple(args, "O:named_group_from_name", &py_name))
+        return NULL;
+
+    if (named_group_from_name(py_name, &group) != SECSuccess) {
+        return NULL;
+    }
+
+    return PyLong_FromUnsignedLong(group);
 }
 
 PyDoc_STRVAR(SSL_get_supported_ssl_version_range_doc,
@@ -4278,6 +4762,8 @@ static PyMethodDef module_methods[] = {
 {"get_ssl_version_from_major_minor",        (PyCFunction)SSL_get_ssl_version_from_major_minor,        METH_VARARGS|METH_KEYWORDS, SSL_get_ssl_version_from_major_minor_doc},
 {"ssl_library_version_name",                (PyCFunction)SSL_ssl_library_version_name,                METH_VARARGS|METH_KEYWORDS, SSL_ssl_library_version_name_doc},
 {"ssl_library_version_from_name",           (PyCFunction)SSL_ssl_library_version_from_name,           METH_VARARGS,               SSL_ssl_library_version_from_name_doc},
+{"named_group_name",                        (PyCFunction)SSL_named_group_name,                        METH_VARARGS|METH_KEYWORDS, SSL_named_group_name_doc},
+{"named_group_from_name",                   (PyCFunction)SSL_named_group_from_name,                   METH_VARARGS,               SSL_named_group_from_name_doc},
 {"get_supported_ssl_version_range",         (PyCFunction)SSL_get_supported_ssl_version_range,         METH_VARARGS|METH_KEYWORDS, SSL_get_supported_ssl_version_range_doc},
 {"get_default_ssl_version_range",           (PyCFunction)SSL_get_default_ssl_version_range,           METH_VARARGS|METH_KEYWORDS, SSL_get_default_ssl_version_range_doc},
 {"set_default_ssl_version_range",           (PyCFunction)SSL_set_default_ssl_version_range,           METH_VARARGS|METH_KEYWORDS, SSL_set_default_ssl_version_range_doc},
@@ -4458,6 +4944,49 @@ if (_AddIntConstantWithLookup(m, alias, constant, \
 
 #undef ExportConstant
 #undef ExportConstantAlias
+
+    /***************************************************************************
+     * Named Groups
+     ***************************************************************************/
+
+    if ((named_group_name_to_value = PyDict_New()) == NULL) {
+        return MOD_ERROR_VAL;
+    }
+    if ((named_group_value_to_name = PyDict_New()) == NULL) {
+        return MOD_ERROR_VAL;
+    }
+    if ((named_group_alias_to_value = PyDict_New()) == NULL) {
+        return MOD_ERROR_VAL;
+    }
+    if ((named_group_value_to_alias = PyDict_New()) == NULL) {
+        return MOD_ERROR_VAL;
+    }
+
+#define ExportNamedGroup(constant, alias)                                   \
+if (_AddIntConstantWithLookup(m, #constant, constant,                       \
+    NULL, named_group_name_to_value, named_group_value_to_name) < 0 ||      \
+    named_group_add_alias(constant, alias) < 0) return MOD_ERROR_VAL;
+
+    ExportNamedGroup(ssl_grp_ec_secp256r1,  "secp256r1");
+    ExportNamedGroup(ssl_grp_ec_secp384r1,  "secp384r1");
+    ExportNamedGroup(ssl_grp_ec_secp521r1,  "secp521r1");
+    ExportNamedGroup(ssl_grp_ec_curve25519, "x25519");
+    ExportNamedGroup(ssl_grp_ffdhe_2048,    "ffdhe2048");
+    ExportNamedGroup(ssl_grp_ffdhe_3072,    "ffdhe3072");
+    ExportNamedGroup(ssl_grp_ffdhe_4096,    "ffdhe4096");
+    ExportNamedGroup(ssl_grp_ffdhe_6144,    "ffdhe6144");
+    ExportNamedGroup(ssl_grp_ffdhe_8192,    "ffdhe8192");
+#ifdef HAVE_SSL_GRP_KEM_SECP256R1MLKEM768
+    ExportNamedGroup(ssl_grp_kem_secp256r1mlkem768,  "SecP256r1MLKEM768");
+#endif
+#ifdef HAVE_SSL_GRP_KEM_MLKEM768X25519
+    ExportNamedGroup(ssl_grp_kem_mlkem768x25519,     "X25519MLKEM768");
+#endif
+#ifdef HAVE_SSL_GRP_KEM_SECP384R1MLKEM1024
+    ExportNamedGroup(ssl_grp_kem_secp384r1mlkem1024, "SecP384r1MLKEM1024");
+#endif
+
+#undef ExportNamedGroup
 
     AddIntConstantName(SSL_VARIANT_STREAM, ssl_variant_stream);
     AddIntConstantName(SSL_VARIANT_DATAGRAM, ssl_variant_datagram);

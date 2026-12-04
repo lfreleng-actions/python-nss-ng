@@ -381,7 +381,7 @@ class Socket:
         ...
 
     def close(self) -> None:
-        """Close the socket."""
+        """Close the socket. Closing a closed socket does nothing."""
         ...
 
     def shutdown(self, how: int = PR_SHUTDOWN_BOTH) -> None:

@@ -8,7 +8,7 @@ This file provides type hints for the C extension module nss.ssl.
 """
 
 import socket
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 # SSL Policy
@@ -86,6 +86,27 @@ def ssl_library_version_from_name(name: str) -> int:
     """Get the SSL library version from its name."""
     ...
 
+# Named groups (TLS key-exchange groups)
+def named_group_name(group: int, repr_kind: int = ...) -> str | int:
+    """Get the name of a named group.
+
+    ``repr_kind`` defaults to ``nss.AsEnumName``, the ``ssl_grp_*``
+    constant name; ``nss.AsString`` gives the IANA TLS Supported
+    Groups name (e.g. ``'secp384r1'``); ``nss.AsEnum`` returns the
+    group as an ``int``. Raises ``ValueError`` for a group this
+    module has no name for.
+    """
+    ...
+
+def named_group_from_name(name: str) -> int:
+    """Get a named group from its constant or IANA name.
+
+    The lookup is case insensitive. Raises ``ValueError`` for an
+    unknown name, or for a group the NSS the module was built
+    against does not provide.
+    """
+    ...
+
 # Cipher suite info
 def get_cipher_suite_info(cipher: int) -> SSLCipherSuiteInfo:
     """Get information about a cipher suite."""
@@ -154,6 +175,22 @@ SSL_LIBRARY_VERSION_TLS_1_0: int
 SSL_LIBRARY_VERSION_TLS_1_1: int
 SSL_LIBRARY_VERSION_TLS_1_2: int
 SSL_LIBRARY_VERSION_TLS_1_3: int
+
+# Named groups (TLS key-exchange groups)
+ssl_grp_ec_secp256r1: int
+ssl_grp_ec_secp384r1: int
+ssl_grp_ec_secp521r1: int
+ssl_grp_ec_curve25519: int
+ssl_grp_ffdhe_2048: int
+ssl_grp_ffdhe_3072: int
+ssl_grp_ffdhe_4096: int
+ssl_grp_ffdhe_6144: int
+ssl_grp_ffdhe_8192: int
+# Post-quantum hybrid groups: present only when the NSS the module was
+# built against provides them (detected at build time).
+ssl_grp_kem_secp256r1mlkem768: int
+ssl_grp_kem_mlkem768x25519: int
+ssl_grp_kem_secp384r1mlkem1024: int
 
 # SSL Options
 SSL_SECURITY: int
@@ -272,6 +309,9 @@ class SSLSocket:
         """
         Set callback function for certificate authentication.
 
+        The socket passed to the callback is valid only while the
+        callback runs; once it returns, the socket acts as closed.
+
         Args:
             callback: Function to verify certificates
             *args: Additional arguments passed to callback
@@ -319,6 +359,36 @@ class SSLSocket:
             max_version: Maximum protocol version. Either a
                 ``SSL_LIBRARY_VERSION_*`` enumerated constant (int) or
                 its string equivalent (e.g. ``'tls1.2'``).
+        """
+        ...
+
+    def set_named_groups(self, groups: Sequence[int | str]) -> None:
+        """
+        Set the TLS key-exchange groups this socket may use.
+
+        The list replaces NSS's defaults: every group it does not name
+        is disabled. Order is preference, most preferred first. A
+        post-quantum hybrid group (e.g. ``'SecP384r1MLKEM1024'``)
+        needs TLS 1.3 on both peers.
+
+        The list does not change the cipher suites. A TLS 1.2 suite
+        without an ephemeral key exchange, such as ``TLS_RSA_*``, uses
+        no group and succeeds whatever the list says; to make every
+        handshake use a listed group, require TLS 1.3 or disable such
+        suites with ``set_cipher_pref()``.
+
+        Args:
+            groups: Non-empty sequence of named groups. Each item is
+                either an ``ssl_grp_*`` constant or other IANA code
+                point (int), passed to NSS as given, or a name
+                accepted by ``named_group_from_name()`` (str).
+
+        Raises:
+            TypeError: ``groups`` is not a sequence, or an item is
+                neither an int nor a str.
+            ValueError: ``groups`` is empty, names a group twice, or
+                holds an unknown or unavailable name.
+            NSPRError: The socket is closed, or NSS refuses the list.
         """
         ...
 
@@ -483,7 +553,7 @@ class SSLSocket:
         ...
 
     def close(self) -> None:
-        """Close the socket."""
+        """Close the socket. Closing a closed socket does nothing."""
         ...
 
     def shutdown(self, how: int = socket.SHUT_RDWR) -> None:
@@ -534,6 +604,22 @@ class SSLChannelInformation:
     @property
     def key_exchange_key_bits(self) -> int:
         """Get the key exchange key length in bits."""
+        ...
+
+    @property
+    def kea_group(self) -> int:
+        """Get the negotiated key-exchange named group (an IANA code point)."""
+        ...
+
+    @property
+    def kea_group_name(self) -> str:
+        """
+        Get the IANA name of the negotiated key-exchange named group.
+
+        For example ``'secp384r1'`` or ``'SecP384r1MLKEM1024'``. A group
+        this module has no constant for is reported as its decimal code
+        point.
+        """
         ...
 
     @property
