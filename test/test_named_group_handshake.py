@@ -41,17 +41,17 @@ def _verify_server(sock, check_sig, is_server, certdb):
     return bool(usage & nss.certificateUsageSSLServer) and cert.verify_hostname(sock.get_hostname())
 
 
-def _configure(sock, named_groups, tls13_only):
+def _configure(sock, named_groups, version):
     if named_groups is not None:
         sock.set_named_groups(named_groups)
-    if tls13_only:
-        sock.set_ssl_version_range("tls1.3", "tls1.3")
+    if version is not None:
+        sock.set_ssl_version_range(version, version)
 
 
 class _Server:
     """Accept one TLS connection on a loopback port and echo one line."""
 
-    def __init__(self, named_groups, tls13_only):
+    def __init__(self, named_groups, version):
         server_cert = nss.find_cert_from_nickname(SERVER_NICKNAME, PASSWORD)
         priv_key = nss.find_key_by_any_cert(server_cert, PASSWORD)
 
@@ -61,7 +61,7 @@ class _Server:
         self.sock.set_ssl_option(ssl.SSL_HANDSHAKE_AS_SERVER, True)
         self.sock.config_secure_server(server_cert, priv_key, server_cert.find_kea_type())
         # Accepted sockets inherit these settings
-        _configure(self.sock, named_groups, tls13_only)
+        _configure(self.sock, named_groups, version)
         self.sock.set_socket_option(io.PR_SockOpt_Reuseaddr, True)
         self.sock.bind(io.NetworkAddress(io.PR_IpAddrLoopback, 0))
         self.sock.listen(1)
@@ -96,7 +96,7 @@ class _Server:
         assert not self.thread.is_alive(), "server thread did not finish"
 
 
-def _client(port, named_groups, tls13_only, retained=None, while_open=None):
+def _client(port, named_groups, version, retained=None, while_open=None):
     sock = ssl.SSLSocket(io.PR_AF_INET)
     try:
         sock.set_ssl_option(ssl.SSL_SECURITY, True)
@@ -111,7 +111,7 @@ def _client(port, named_groups, tls13_only, retained=None, while_open=None):
                 return _verify_server(cb_sock, check_sig, is_server, certdb)
 
             sock.set_auth_certificate_callback(retain, nss.get_default_certdb())
-        _configure(sock, named_groups, tls13_only)
+        _configure(sock, named_groups, version)
         sock.connect(io.NetworkAddress(io.PR_IpAddrLoopback, port), TIMEOUT)
         sock.send(b"ping\n")
         assert sock.readline() == b"{ping}\n"
@@ -135,11 +135,11 @@ def handshake(nss_db_context):
     )
     ssl.config_server_session_id_cache()
 
-    def run(client_groups, server_groups, tls13_only=False, retained=None, while_open=None):
-        server = _Server(server_groups, tls13_only)
+    def run(client_groups, server_groups, version=None, retained=None, while_open=None):
+        server = _Server(server_groups, version)
         client_info = client_error = None
         try:
-            client_info = _client(server.port, client_groups, tls13_only, retained, while_open)
+            client_info = _client(server.port, client_groups, version, retained, while_open)
         except NSPRError as e:
             client_error = e
         finally:
@@ -159,6 +159,22 @@ class TestNamedGroupHandshake:
         assert error is None
         assert client_info is not None
         assert server_info is not None
+        for info in (client_info, server_info):
+            assert info.kea_group == ssl.ssl_grp_ec_secp384r1
+            assert info.kea_group_name == "secp384r1"
+
+    @pytest.mark.parametrize("version", ["tls1.2", "tls1.3"])
+    def test_group_in_channel_info_text(self, handshake, version):
+        client_info, server_info, error = handshake(["secp384r1"], ["secp384r1"], version=version)
+        assert error is None
+        assert client_info is not None
+        assert server_info is not None
+        for info in (client_info, server_info):
+            text = str(info)
+            assert "Key Exchange Group" in text
+            assert "secp384r1 (0x18)" in text
+            assert f"(0x{info.cipher_suite:x})" in text
+            assert any("secp384r1 (0x18)" in str(item) for item in info.format_lines())
 
     def test_no_common_group_fails(self, handshake):
         client_info, server_info, error = handshake(["secp384r1"], ["secp521r1"])
@@ -170,6 +186,9 @@ class TestNamedGroupHandshake:
         client_info, server_info, error = handshake(["secp521r1", "secp384r1"], ["secp384r1"])
         assert error is None
         assert client_info is not None
+        assert server_info is not None
+        assert client_info.kea_group_name == "secp384r1"
+        assert server_info.kea_group_name == "secp384r1"
 
     def test_retained_callback_socket_is_detached(self, handshake):
         # The socket passed to the auth-certificate callback borrows the
@@ -199,14 +218,30 @@ class TestNamedGroupHandshake:
         with pytest.raises(NSPRError, match="socket is closed"):
             retained[0].set_named_groups(["secp384r1"])
 
+    @pytest.mark.parametrize(
+        ("server_groups", "expected"),
+        [(["secp384r1", "secp521r1"], "secp384r1"), (["secp521r1", "secp384r1"], "secp521r1")],
+    )
+    def test_server_preference_order_wins(self, handshake, server_groups, expected):
+        client_info, server_info, error = handshake(["secp384r1", "secp521r1"], server_groups)
+        assert error is None
+        assert client_info is not None
+        assert server_info is not None
+        assert client_info.kea_group_name == expected
+        assert server_info.kea_group_name == expected
+
     @pytest.mark.skipif(
         not hasattr(ssl, "ssl_grp_kem_secp384r1mlkem1024"),
         reason="NSS build lacks SecP384r1MLKEM1024",
     )
     def test_hybrid_group_over_tls13(self, handshake):
         client_info, server_info, error = handshake(
-            ["SecP384r1MLKEM1024"], ["SecP384r1MLKEM1024"], tls13_only=True
+            ["SecP384r1MLKEM1024"], ["SecP384r1MLKEM1024"], version="tls1.3"
         )
         assert error is None
         assert client_info is not None
+        assert server_info is not None
         assert client_info.protocol_version == ssl.SSL_LIBRARY_VERSION_TLS_1_3
+        for info in (client_info, server_info):
+            assert info.kea_group == 4589
+            assert info.kea_group_name == "SecP384r1MLKEM1024"

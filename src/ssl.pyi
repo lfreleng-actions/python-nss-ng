@@ -607,6 +607,22 @@ class SSLChannelInformation:
         ...
 
     @property
+    def kea_group(self) -> int:
+        """Get the negotiated key-exchange named group (an IANA code point)."""
+        ...
+
+    @property
+    def kea_group_name(self) -> str:
+        """
+        Get the IANA name of the negotiated key-exchange named group.
+
+        For example ``'secp384r1'`` or ``'SecP384r1MLKEM1024'``. A group
+        this module has no constant for is reported as its decimal code
+        point.
+        """
+        ...
+
+    @property
     def creation_time(self) -> int:
         """Get the creation time."""
         ...

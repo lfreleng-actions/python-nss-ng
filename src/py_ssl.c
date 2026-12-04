@@ -90,6 +90,9 @@ static SECStatus
 named_group_from_name(PyObject *py_name, SSLNamedGroup *group);
 
 static PyObject *
+named_group_display_name(unsigned long group);
+
+static PyObject *
 SSLChannelInformation_new_from_SSLChannelInfo(SSLChannelInfo *info);
 
 
@@ -3059,6 +3062,22 @@ SSLChannelInformation_get_kea_key_bits(SSLChannelInformation *self, void *closur
 }
 
 static PyObject *
+SSLChannelInformation_get_kea_group(SSLChannelInformation *self, void *closure)
+{
+    TraceMethodEnter(self);
+
+    return PyLong_FromLong(self->info.keaGroup);
+}
+
+static PyObject *
+SSLChannelInformation_get_kea_group_name(SSLChannelInformation *self, void *closure)
+{
+    TraceMethodEnter(self);
+
+    return named_group_display_name(self->info.keaGroup);
+}
+
+static PyObject *
 SSLChannelInformation_get_creation_time(SSLChannelInformation *self, void *closure)
 {
     TraceMethodEnter(self);
@@ -3143,6 +3162,8 @@ PyGetSetDef SSLChannelInformation_getseters[] = {
     {"cipher_suite",            (getter)SSLChannelInformation_get_cipher_suite,            NULL, "Returns the cipher suite enum", NULL},
     {"auth_key_bits",           (getter)SSLChannelInformation_get_auth_key_bits,           NULL, "Returns the auth key bits", NULL},
     {"kea_key_bits",            (getter)SSLChannelInformation_get_kea_key_bits,            NULL, "Returns the kea key bits", NULL},
+    {"kea_group",               (getter)SSLChannelInformation_get_kea_group,               NULL, "Returns the negotiated key-exchange named group (an ssl_grp_* constant or other IANA code point)", NULL},
+    {"kea_group_name",          (getter)SSLChannelInformation_get_kea_group_name,          NULL, "Returns the IANA name of the negotiated key-exchange named group, or its code point as a string if this module has no name for it", NULL},
     {"creation_time",           (getter)SSLChannelInformation_get_creation_time,           NULL, "Returns creation time as a DateTime object in local time zone", NULL},
     {"creation_time_utc",       (getter)SSLChannelInformation_get_creation_time_utc,       NULL, "Returns creation time as a DateTime object in UTC time zone", NULL},
     {"last_access_time",        (getter)SSLChannelInformation_get_last_access_time,        NULL, "Returns last access time as a DateTime object in local time zone", NULL},
@@ -3203,7 +3224,14 @@ SSLChannelInformation_format_lines(SSLChannelInformation *self, PyObject *args, 
     Py_CLEAR(obj3);
 
     if ((obj2 = cipher_suite_to_name(self->info.cipherSuite)) == NULL) {
-        goto fail;
+        /* The name table lacks some suites, the TLS 1.3 ones among them */
+        if (!PyErr_ExceptionMatches(PyExc_KeyError)) {
+            goto fail;
+        }
+        PyErr_Clear();
+        if ((obj2 = PyUnicode_FromString(_("unknown"))) == NULL) {
+            goto fail;
+        }
     }
     if ((obj3 = PyBaseString_UTF8(obj2, "cipher_suite_to_name")) == NULL) {
         goto fail;
@@ -3225,6 +3253,16 @@ SSLChannelInformation_format_lines(SSLChannelInformation *self, PyObject *args, 
     obj1 = PyLong_FromLong(self->info.keaKeyBits);
     FMT_OBJ_AND_APPEND(lines, _("Key Exchange Key Bits"), obj1, level, fail);
     Py_CLEAR(obj1);
+
+    if ((obj2 = named_group_display_name(self->info.keaGroup)) == NULL) {
+        goto fail;
+    }
+    if ((obj1 = PyUnicode_FromFormat("%U (0x%x)", obj2, (unsigned int)self->info.keaGroup)) == NULL) {
+        goto fail;
+    }
+    FMT_OBJ_AND_APPEND(lines, _("Key Exchange Group"), obj1, level, fail);
+    Py_CLEAR(obj1);
+    Py_CLEAR(obj2);
 
     if ((obj1 = timestamp_to_DateTime(self->info.creationTime, false)) == NULL) {
         goto fail;
@@ -4145,6 +4183,35 @@ named_group_lookup(PyObject *lookup, unsigned long group)
             PyErr_Format(PyExc_ValueError, "unknown named group: %lu", group);
         }
         return NULL;
+    }
+
+    Py_INCREF(py_name);
+    return py_name;
+}
+
+/*
+ * Return the IANA name of a named group, or its decimal code point when
+ * this module has no constant for it, so a group NSS adds later still
+ * reports something useful.
+ */
+static PyObject *
+named_group_display_name(unsigned long group)
+{
+    PyObject *py_value;
+    PyObject *py_name;
+
+    if ((py_value = PyLong_FromUnsignedLong(group)) == NULL) {
+        return NULL;
+    }
+
+    py_name = PyDict_GetItemWithError(named_group_value_to_alias, py_value);
+    Py_DECREF(py_value);
+
+    if (py_name == NULL) {
+        if (PyErr_Occurred()) {
+            return NULL;
+        }
+        return PyUnicode_FromFormat("%lu", group);
     }
 
     Py_INCREF(py_name);
