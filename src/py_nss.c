@@ -23348,7 +23348,7 @@ pk11_import_crl(PyObject *self, PyObject *args)
 }
 
 PyDoc_STRVAR(pk11_create_pbev2_algorithm_id_doc,
-"create_pbev2_algorithm_id(pbe_alg=SEC_OID_PKCS5_PBKDF2, cipher_alg=SEC_OID_AES_256_CBC, prf_alg=SEC_OID_HMAC_SHA1, key_length=0, iterations=100, salt=None) -> AlgorithmID \n\
+"create_pbev2_algorithm_id(pbe_alg=SEC_OID_PKCS5_PBKDF2, cipher_alg=SEC_OID_AES_256_CBC, prf_alg=SEC_OID_HMAC_SHA384, key_length=0, iterations=600000, salt=None) -> AlgorithmID \n\
 \n\
 :Parameters:\n\
     pbe_alg : may be one of integer, string or SecItem (see below)\n\
@@ -23397,10 +23397,10 @@ pk11_create_pbev2_algorithm_id(PyObject *self, PyObject *args, PyObject *kwds)
     SECOidTag cipher_alg_tag = SEC_OID_AES_256_CBC;
 
     PyObject *py_prf_alg = NULL;
-    SECOidTag prf_alg_tag = SEC_OID_HMAC_SHA1;
+    SECOidTag prf_alg_tag = SEC_OID_HMAC_SHA384;
 
     int key_length = 0;
-    int iterations = 100;
+    int iterations = 600000;
 
     SECItem_param *salt_param = NULL;
 

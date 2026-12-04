@@ -19,7 +19,6 @@ class TestRSAGenParamsDefaults:
 
 
 class TestPBEv2AlgorithmIDDefaults:
-    @pytest.mark.xfail(strict=True, reason="default PRF not yet HMAC SHA-384")
     def test_default_prf_and_iterations(self):
         alg_id = str(nss.create_pbev2_algorithm_id())
         assert "Algorithm: HMAC SHA-384" in alg_id
