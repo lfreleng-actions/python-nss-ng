@@ -213,11 +213,11 @@ def create_context_by_sym_key(
     ...
 
 def create_pbev2_algorithm_id(
-    pbe_alg: int,
-    cipher_alg: int,
-    prf_alg: int,
-    key_length: int,
-    iterations: int,
+    pbe_alg: int = ...,
+    cipher_alg: int = ...,
+    prf_alg: int = ...,
+    key_length: int = ...,
+    iterations: int = ...,
     salt: bytes | None = None,
 ) -> AlgorithmID:
     """Create a PBKDF2 algorithm ID."""

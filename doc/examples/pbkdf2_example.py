@@ -208,8 +208,8 @@ def main():
 
     parser.set_defaults(pbe_alg = 'SEC_OID_PKCS5_PBKDF2',
                         cipher_alg = 'SEC_OID_AES_256_CBC',
-                        prf_alg = 'SEC_OID_HMAC_SHA1',
-                        iterations = 100,
+                        prf_alg = 'SEC_OID_HMAC_SHA384',
+                        iterations = 600000,
                         key_length = 0,
                         salt = None,
                         password = 'password',
