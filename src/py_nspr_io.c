@@ -2433,15 +2433,15 @@ _readline(Socket *self, long size)
                 end = beg + self->readahead.len;
             }
             /* Scan for a newline, stop at a newline or the limit of the scan, whichever comes first */
-            for (p = beg; p < end && *p != '\n'; p++);
-            line_len = p - beg;
+            p = memchr(beg, '\n', end - beg);
+            line_len = p ? p - beg : end - beg;
             /* Where did we stop?
              * At the size limit? Then return size bytes.
              * At the end of the readahead buffer? No newline found, get more data.
              * At a newline? Then return from the beginning of the buffer up to and including the newline */
             if ((size > 0) && (line_len == size)) goto return_line;
             if (line_len == self->readahead.len)  goto more_data;
-            assert(*p == '\n');			/* 1st two conditions don't apply, must have found newline */
+            assert(p != NULL);			/* 1st two conditions don't apply, must have found newline */
             line_len++;				/* always include line ending chars */
             goto return_line;
         }
@@ -3550,7 +3550,6 @@ PyDoc_STRVAR(io_get_proto_by_name_doc,
 static PyObject *
 io_get_proto_by_name(PyObject *self, PyObject *args)
 {
-    int rv;
     char *name;
     char buffer[PR_NETDB_BUF_SIZE]; /* this is where data pointed to in PRProtoEnt is stored */
     PRProtoEnt proto_ent;
@@ -3560,7 +3559,7 @@ io_get_proto_by_name(PyObject *self, PyObject *args)
     }
 
     Py_BEGIN_ALLOW_THREADS
-    if ((rv = PR_GetProtoByName(name, buffer, sizeof(buffer), &proto_ent)) == PR_FAILURE) {
+    if (PR_GetProtoByName(name, buffer, sizeof(buffer), &proto_ent) == PR_FAILURE) {
 	Py_BLOCK_THREADS
         return set_nspr_error(NULL);
     }
@@ -3577,7 +3576,6 @@ Raises an exception if the lookup fails.");
 static PyObject *
 io_get_proto_by_number(PyObject *self, PyObject *args)
 {
-    int rv;
     int number;
     char buffer[PR_NETDB_BUF_SIZE]; /* this is where data pointed to in PRProtoEnt is stored */
     PRProtoEnt proto_ent;
@@ -3591,7 +3589,7 @@ io_get_proto_by_number(PyObject *self, PyObject *args)
     }
 
     Py_BEGIN_ALLOW_THREADS
-    if ((rv = PR_GetProtoByNumber(number, buffer, sizeof(buffer), &proto_ent)) == PR_FAILURE) {
+    if (PR_GetProtoByNumber(number, buffer, sizeof(buffer), &proto_ent) == PR_FAILURE) {
 	Py_BLOCK_THREADS
         return set_nspr_error(NULL);
     }

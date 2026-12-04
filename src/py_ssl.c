@@ -2328,7 +2328,8 @@ SSLSocket_init(SSLSocket *self, PyObject *args, PyObject *kwds)
     if (SocketType.tp_init((PyObject *)self, args, kwds) < 0)
         return -1;
 
-    if ((ssl_socket = SSL_ImportFD(NULL, self->pr_socket)) == NULL) {
+    ssl_socket = SSL_ImportFD(NULL, self->pr_socket);
+    if (ssl_socket == NULL) {
         set_nspr_error(NULL);
         return -1;
     }
