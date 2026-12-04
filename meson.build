@@ -55,6 +55,21 @@ if cc.get_id() == 'clang' or cc.get_id() == 'gcc'
   ])
 endif
 
+# The hybrid post-quantum key-exchange groups arrived after the oldest
+# supported NSS. They are enum members of SSLNamedGroup, invisible to
+# the preprocessor, so probe the headers for each one and tell nss.ssl
+# which it may export.
+ssl_c_args = []
+foreach named_group : [
+  'ssl_grp_kem_secp256r1mlkem768',
+  'ssl_grp_kem_mlkem768x25519',
+  'ssl_grp_kem_secp384r1mlkem1024',
+]
+  if cc.has_header_symbol('sslt.h', named_group, dependencies: nss_dep)
+    ssl_c_args += '-DHAVE_' + named_group.to_upper()
+  endif
+endforeach
+
 # Set up RPATH so extension modules can find NSS/NSPR libraries
 # This ensures the .so files can load even when LD_LIBRARY_PATH isn't set
 link_args = []
@@ -118,7 +133,7 @@ py.extension_module(
   'src/py_ssl.c',
   dependencies: [py_dep, nss_dep, nspr_dep],
   include_directories: inc_dirs,
-  c_args: warning_flags,
+  c_args: warning_flags + ssl_c_args,
   link_args: link_args,
   install: true,
   subdir: 'nss',

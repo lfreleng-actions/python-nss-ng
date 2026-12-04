@@ -20,6 +20,7 @@ import pytest
 import nss.error
 import nss.io
 import nss.nss
+import nss.ssl
 
 ITERATIONS = 2000
 
@@ -166,3 +167,26 @@ class TestErrorReferenceLeaks:
         cve = nss.error.CertVerifyError("message", nss.error.SEC_ERROR_EXPIRED_CERTIFICATE, 5)
         assert cve.errno == nss.error.SEC_ERROR_EXPIRED_CERTIFICATE
         assert cve.usages == 5
+
+
+class TestNamedGroupReferenceLeaks:
+    """Rejected named-group arguments must not strand references."""
+
+    def test_rejected_names_do_not_leak(self):
+        unknown = "a group name long enough to be its own allocation" * 2
+
+        def unknown_name():
+            with pytest.raises(ValueError):
+                nss.ssl.named_group_from_name(unknown + "x")
+
+        def unknown_value():
+            with pytest.raises(ValueError):
+                nss.ssl.named_group_name(22, nss.nss.AsString)
+
+        def not_a_name():
+            with pytest.raises(TypeError):
+                nss.ssl.named_group_from_name(24)  # type: ignore[arg-type, unused-ignore]  # pyright: ignore[reportArgumentType]
+
+        for fn in (unknown_name, unknown_value, not_a_name):
+            _, per_call = _growth(fn, "str")
+            assert per_call < MAX_BYTES_PER_ITERATION
