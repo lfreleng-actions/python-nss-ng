@@ -24427,7 +24427,7 @@ pkcs12_export_feed(void *arg, const char *buf, unsigned long len)
 }
 
 PyDoc_STRVAR(pkcs12_export_doc,
-"pkcs12_export(nickname, pkcs12_password, key_cipher=SEC_OID_PKCS12_V2_PBE_WITH_SHA1_AND_3KEY_TRIPLE_DES_CBC, cert_cipher=SEC_OID_PKCS12_V2_PBE_WITH_SHA1_AND_40_BIT_RC2_CBC, pin_args=None) \n\
+"pkcs12_export(nickname, pkcs12_password, key_cipher=SEC_OID_AES_256_CBC, cert_cipher=SEC_OID_UNKNOWN, pin_args=None, mac_alg=SEC_OID_SHA384) \n\
 \n\
 :Parameters:\n\
     nickname : string\n\
@@ -24441,12 +24441,18 @@ PyDoc_STRVAR(pkcs12_export_doc,
         method to select the encryption cipher.\n\
     cert_cipher : int\n\
         A SEC OID TAG enumerated constant selecting the\n\
-        encryption for the certificates (see below).\n\
+        encryption for the certificates (see below). The\n\
+        default, SEC_OID_UNKNOWN, leaves them unencrypted.\n\
         Also see `nss.pkcs12_map_cipher()` for an alternative\n\
         method to select the encryption cipher.\n\
     pin_args : tuple\n\
         Extra parameters which will\n\
         be passed to the password callback function.\n\
+    mac_alg : int\n\
+        A SEC OID TAG enumerated constant selecting the hash\n\
+        for the password integrity MAC over the file, for\n\
+        example SEC_OID_SHA384 (the default) or SEC_OID_SHA1\n\
+        for readers limited to legacy PKCS #12.\n\
 \n\
 pkcs12_export() is used to export a certificate and private key pair\n\
 from the NSS database in a protected manner. It produces the binary\n\
@@ -24469,12 +24475,15 @@ also the certificate and meta-data associated with the keys. Password\n\
 based encryption is used to protect private keys (i.e. key_cipher) on\n\
 export to a PKCS #12 file and also the entire package when allowed\n\
 (i.e. cert_cipher). If no algorithm is specified it defaults to using\n\
-'PKCS #12 V2 PBE With SHA-1 And 3KEY Triple DES-CBC' for private key\n\
-encryption. For historical export control reasons 'PKCS #12 V2 PBE\n\
-With SHA-1 And 40 Bit RC2 CBC' is the default for the overall package\n\
-encryption when not in FIPS mode and no package encryption when in\n\
-FIPS mode. The private key is always protected with strong encryption\n\
-by default.\n\
+PKCS #5 v2 password based encryption with AES-256-CBC for private key\n\
+encryption, and protects the integrity of the file with a SHA-384\n\
+MAC (see mac_alg). A reader limited to legacy PKCS #12 needs both a\n\
+legacy key_cipher and mac_alg=SEC_OID_SHA1. The certificates and\n\
+their meta-data are not encrypted by default, in FIPS mode or not:\n\
+cert_cipher defaults to SEC_OID_UNKNOWN, because the crypto policies\n\
+of many distributions disable the PKCS #12 ciphers. To encrypt them,\n\
+pass a cert_cipher that the NSS policy in force permits. The private\n\
+key is always protected with strong encryption by default.\n\
 \n\
 A list of ciphers follows, the term is the SEC OID TAG followed by a\n\
 friendly description.\n\
@@ -24493,7 +24502,7 @@ friendly description.\n\
     SEC_OID_AES_192_CBC\n\
         AES-192-CBC.\n\
     SEC_OID_AES_256_CBC\n\
-        AES-256-CBC.\n\
+        AES-256-CBC. The default key_cipher.\n\
     SEC_OID_CAMELLIA_128_CBC\n\
         CAMELLIA-128-CBC.\n\
     SEC_OID_CAMELLIA_192_CBC\n\
@@ -24539,13 +24548,14 @@ static PyObject *
 pkcs12_export(PyObject *self, PyObject *args, PyObject *kwds)
 {
     static char *kwlist[] = {"nickname", "pkcs12_password", "key_cipher",
-                             "cert_cipher", "pin_args", NULL};
+                             "cert_cipher", "pin_args", "mac_alg", NULL};
     char *utf8_nickname = NULL;
     char *utf8_pkcs12_password = NULL;
     Py_ssize_t utf8_pkcs12_password_len = 0;
     unsigned int key_cipher = SEC_OID_UNKNOWN;
     unsigned int cert_cipher = SEC_OID_UNKNOWN;
     PyObject *pin_args = Py_None;
+    unsigned int mac_alg = SEC_OID_SHA384;
     PyObject *py_encoded_buf = NULL;
 
     SEC_PKCS12ExportContext *export_ctx = NULL;
@@ -24563,20 +24573,20 @@ pkcs12_export(PyObject *self, PyObject *args, PyObject *kwds)
      */
     PORT_SetUCS2_ASCIIConversionFunction(secport_ucs2_to_utf8);
 
-    key_cipher = SEC_OID_PKCS12_V2_PBE_WITH_SHA1_AND_3KEY_TRIPLE_DES_CBC;
+    key_cipher = SEC_OID_AES_256_CBC;
     /* Use SEC_OID_UNKNOWN (unencrypted cert safe) to work around strict NSS crypto
      * policies in modern distributions (Fedora 42+) that disable PKCS#12 encryption
-     * algorithms. The private key is still encrypted with 3DES, which is what matters
+     * algorithms. The private key is still encrypted with AES-256-CBC, which is what matters
      * for security. The certificate is public data anyway.
      * Users can still override by passing cert_cipher parameter if their NSS allows it.
      */
     cert_cipher = SEC_OID_UNKNOWN;
 
-    if (!PyArg_ParseTupleAndKeywords(args, kwds, "eses#|IIO&:pkcs12_export", kwlist,
+    if (!PyArg_ParseTupleAndKeywords(args, kwds, "eses#|IIO&I:pkcs12_export", kwlist,
                                      "utf-8", &utf8_nickname,
                                      "utf-8", &utf8_pkcs12_password, &utf8_pkcs12_password_len,
                                      &key_cipher, &cert_cipher,
-                                     TupleOrNoneConvert, &pin_args))
+                                     TupleOrNoneConvert, &pin_args, &mac_alg))
         return NULL;
 
     utf8_pkcs12_password_item.len = utf8_pkcs12_password_len;
@@ -24621,7 +24631,7 @@ pkcs12_export(PyObject *self, PyObject *args, PyObject *kwds)
         goto exit;
     }
 
-    if (SEC_PKCS12AddPasswordIntegrity(export_ctx, &utf8_pkcs12_password_item, SEC_OID_SHA1) != SECSuccess) {
+    if (SEC_PKCS12AddPasswordIntegrity(export_ctx, &utf8_pkcs12_password_item, (SECOidTag)mac_alg) != SECSuccess) {
         set_nspr_error("PKCS12 add password integrity failed");
         goto exit;
     }

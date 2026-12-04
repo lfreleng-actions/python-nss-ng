@@ -64,7 +64,6 @@ class TestPKCS12ExportDefaults:
         nss.pkcs12_enable_all_ciphers()
         self.pk12_path = tmp_path / "exported_test_user.p12"
 
-    @pytest.mark.xfail(strict=True, reason="default not yet AES-256-CBC with SHA-384 MAC")
     def test_default_protection(self):
         pkcs12_data = export_pk12(self.pk12_path)
         listing = list_pk12(self.pk12_path)
@@ -98,7 +97,6 @@ class TestPKCS12ExportDefaults:
         assert "Triple DES" in listing
         assert "AES-256-CBC" not in listing
 
-    @pytest.mark.xfail(strict=True, reason="pkcs12_export() has no mac_alg yet")
     def test_explicit_mac_alg(self):
         pkcs12_data = export_pk12(
             self.pk12_path,
