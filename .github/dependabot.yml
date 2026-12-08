@@ -29,6 +29,10 @@ updates:
       default-days: 7
     exclude-paths:
       - "LICENSES/**"
+    # pyproject.toml names each of these in [build-system] requires as
+    # well. For such a package the uv updater changes no file and records
+    # an error ("No files have changed!"), so the run ends in failure.
     ignore:
       - dependency-name: "meson"
       - dependency-name: "meson-python"
+      - dependency-name: "ninja"
