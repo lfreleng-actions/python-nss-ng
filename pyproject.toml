@@ -7,7 +7,10 @@ requires = [
     "meson>=1.10.0",
     "ninja",
 ]
-build-backend = "mesonpy"
+# meson-python behind scripts/build_backend.py, which adds the hooks
+# that report the metadata without a build
+build-backend = "build_backend"
+backend-path = ["scripts"]
 
 [project]
 name = "python-nss-ng"
