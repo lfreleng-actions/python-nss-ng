@@ -42,7 +42,7 @@ jobs:
       contents: read
       pull-requests: read  # Read PR context for the reusable workflow
     # yamllint disable-line rule:line-length
-    uses: lfreleng-actions/python-workflows/.github/workflows/build-test-multiarch.yaml@3e3a7110d3b488affb496f886806f1bec0b4eeb9  # v0.8.4
+    uses: lfreleng-actions/python-workflows/.github/workflows/build-test-multiarch.yaml@38afcb6376322b18cba0940bda12cc0a8e6c3a16  # v0.8.6
     with:
       # Build NSS/NSPR from source during the python-build step.
       make: true
