@@ -263,6 +263,9 @@ More information on python-nss-ng is available on the
 To restrict or prefer the TLS key-exchange groups a connection uses, see
 [Restricting TLS Key-Exchange Groups](doc/TLS_KEY_EXCHANGE_GROUPS.md).
 
+For the design of native-extension fuzzing, see
+[Fuzzing the C extension](docs/FUZZING_DESIGN.md).
+
 For information on NSS and NSPR, see the following:
 
 - Network Security Services:
