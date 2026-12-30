@@ -119,7 +119,7 @@ repos:
         # Third-party modules the scanned code imports, pinned to uv.lock,
         # so imports resolve; typings/ stubs cover the compiled nss module
         additional_dependencies:
-          - hypothesis==6.177.1
+          - hypothesis==6.177.3
           - meson-python==0.22.1
           - mypy==2.5.0
           - pytest==9.2.0
